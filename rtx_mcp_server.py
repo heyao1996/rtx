@@ -81,6 +81,7 @@ TOOLS = [
         "description": "查询后台任务进度（rtx_bgexec 派发的）",
         "inputSchema": {"type": "object", "properties": {
             "task_id": {"type": "string", "description": "rtx_bgexec 返回的 task id"},
+            "limit": {"type": "integer", "description": "可选，tail 字节数（默认 4096），输出被截断时调大"},
         }, "required": ["task_id"]},
     },
     {
@@ -191,9 +192,15 @@ def handle_tool(name, args):
     if name == "rtx_socks_list":
         return rtxctl("socks", "-list")
     if name == "rtx_bgstatus":
-        return rtxctl("bgstatus", a.get("task_id", ""))
+        # CLI 要求 -bgid flag（位置参数会报 need -bgid）
+        bgargs = ["bgstatus", "-bgid", a.get("task_id", "")]
+        limit = a.get("limit")
+        if limit:
+            bgargs += ["-limit", str(limit)]
+        return rtxctl(*bgargs)
     if name == "rtx_bgcancel":
-        return rtxctl("bgcancel", a.get("task_id", ""))
+        # 同上，bgcancel 也要求 -bgid
+        return rtxctl("bgcancel", "-bgid", a.get("task_id", ""))
     if name == "rtx_exec":
         if agent:
             return rtxctl("exec", "-agent", agent, "-cmd", a.get("cmd", ""))
@@ -227,7 +234,7 @@ def send(msg):
 
 
 def main():
-    server_info = {"name": "rtx-mcp", "version": "1.1.0"}
+    server_info = {"name": "rtx-mcp", "version": "1.5.0"}
     initialized = False
     for line in sys.stdin:
         line = line.strip()

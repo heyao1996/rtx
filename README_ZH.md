@@ -27,7 +27,7 @@
 
 **设计要点**：
 - **大脑在外部、执行器在内网**：API key / 模型推理不落地内网，内网 agent 不需要出网到模型 API
-- **执行器 3MB 静态二进制**：Go 全标准库实现（零第三方依赖），Linux / Windows / macOS / ARM 全平台
+- **执行器 ~5.8MB 静态二进制**：Go 标准库 + vendor yamux（MPL-2.0），离线可复现构建，Linux / Windows / macOS / ARM 全平台
 - **Reverse RPC**：agent 主动回连，穿透 NAT 和多层隧道，断线自动重连（随机 jitter）
 - **AI 远程执行**：agent 作为 AI 的执行端——命令在目标机器上原生执行（Linux= bash / Windows= cmd），结果直接回到本地
 - **自带穿透（v1.5，SOCKS5）**：复用已有控制连接做多路复用（yamux），**监听开在控制侧** —— 目标机**不开新端口、不落新二进制、不新增连接**；支持 `socks5h`（域名由 agent 侧解析）；无出网主机可用 `rtx socks -expose`（v1.6，跳板侧暴露）+ `-proxy socks5://<跳板>:1080 -tls -pin` 逐层接入
@@ -118,19 +118,29 @@ rtxctl ls && rtxctl exec -cmd "whoami"
 ## 远程可达性场景
 
 - 本机访问不到目标、上线 agent 可达 → 把 agent 部署到可达机器，AI 全部操作穿透到该机器
+- **目标能直连本机（同 VPN / 本机有公网 IP）→ 无需 VPS**：本机直接起 server，agent `-c <本机IP>:<port>` 反连；`--ctrl` 仍绑 `127.0.0.1`。验证可达性须从**目标侧** `nc -z`（本机测自己 VPN/tun IP 会假阴性，见「安全」）
 - 多层内网 → agent 经隧道端口映射 / socks5（`-proxy`）反连
 - 集成 AI → Claude Code MCP（`rtx_mcp_server.py`），AI 直接调用 rtx_* 工具在 agent 上执行
 
 ## 构建产物
 
-各平台均 ~3MB：darwin / linux-amd64 / linux-arm64 / windows-amd64 / windows-arm64
-（`-ldflags="-s -w"` + CGO=0 + 全标准库）
+各平台均 ~5.8MB（stripped）：darwin / linux-amd64 / linux-arm64 / windows-amd64 / windows-arm64
+（`-ldflags="-s -w"` + CGO=0 + 全标准库 + vendor yamux；v1.5 起 yamux vendor 使体积较早期 ~3MB 增长，早期「3MB」卖点已过时）
 
 ## 安全
 
 - 控制 API 仅绑定 127.0.0.1（本地经 SSH 隧道访问）
 - agent 注册需 token 认证
 - 行动注意：EDR 环境部署 agent 走合法通道；用后 kill + 清理残留
+
+### 实战 OPSEC 注意事项（2026-11 实证，HTB Takeoff 本机作 server）
+
+- ⚠️ **ctrl 绑 0.0.0.0 = 被控目标反打你的 C2**：目标 root 既能从 agent 进程 `ps` 读到 token，又能反连 ctrl 端口 → 可控制/杀死你的 agent、或把 C2 当跳板打你内网。务必绑 127.0.0.1（实测：目标 `nc -z <本机VPN-IP> <ctrl-port>` = REACHABLE、`curl` 返回 404）。
+- **token 走 `RTX_TOKEN` 环境变量，禁用 `-t`**：`-t` 使 token 出现在 agent 进程 `ps` 命令行（实测明文可见）；systemd unit 用 `Environment=RTX_TOKEN=...` + ExecStart 不带 `-t`。
+- **agent id 每进程唯一**：server 按 id 注册、后连覆盖前者（last-writer-wins）；复用 id 会在 kill 任一进程后误判整个 id offline。
+- **通过 C2 通道清理该通道自身进程，用具体 PID**：宽 `-f` pattern（如 `pkill -f rtxa`）会匹配到 agent 自身 → exec timeout 自残。
+- **验证可达性从目标侧验**：本机 `nc <自己VPN/tun IP>` 可能假阴性（macOS 对本机→自己 tun IP 不本地回环），须从 agent 侧 `nc -z <server-IP> <port>` 确认。
+- **绑端口前先 `lsof`**：常见被占端口（9000/8080 等）会撞车。
 
 ## Changelog / 更新记录
 

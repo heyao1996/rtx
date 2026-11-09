@@ -35,6 +35,7 @@ var (
 	ctrlAddr   = flag.String("ctrl", ":9001", "control api addr")
 	wsAddr     = flag.String("wsl", "", "websocket listen addr (ws/wss agent dial-back, optional)")
 	token      = flag.String("t", "", "auth token (agent 与控制 API 共用)")
+	tokenFile  = flag.String("tf", "", "静态 token 文件（trim 后使用，优先于 -t；保证 token 固定不变）")
 	tlsEnable  = flag.Bool("tls", false, "")
 	certFile   = flag.String("tls-cert", "", "")
 	keyFile    = flag.String("tls-key", "", "")
@@ -535,12 +536,22 @@ func (s *Server) handleAgentConn2(ln *serverWSLink) {
 
 func main() {
 	flag.Parse()
-	// token 可走环境变量：避免出现在进程 cmdline 里
+	// 静态 token：-tf 文件 > -t 参数 > RTX_TOKEN 环境变量。三者都缺就拒绝启动。
+	// 本工具**不做动态 token**：服务端与 agent 必须持有同一个常量 token，
+	// 避免「server 重启后 token 漂移、旧 agent/CLI 全部 unauthorized」这一类故障。
+	if *tokenFile != "" {
+		b, err := os.ReadFile(*tokenFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "token-file:", err)
+			os.Exit(1)
+		}
+		*token = strings.TrimSpace(string(b))
+	}
 	if *token == "" {
 		*token = os.Getenv("RTX_TOKEN")
 	}
 	if *token == "" {
-		fmt.Fprintln(os.Stderr, "usage: server -l :9000 -t <token> [--ctrl :9001]")
+		fmt.Fprintln(os.Stderr, "usage: server -l :9000 -t <token> | -tf <tokenfile> | RTX_TOKEN=<token> [--ctrl :9001]")
 		os.Exit(1)
 	}
 	s := NewServer(*token)

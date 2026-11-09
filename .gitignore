@@ -19,3 +19,6 @@ OPSEC-EVASION.md
 
 # python cache
 __pycache__/
+
+# 本地工具私有数据
+.pi/

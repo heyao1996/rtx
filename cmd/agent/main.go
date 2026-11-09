@@ -35,6 +35,7 @@ import (
 var (
 	serverAddr = flag.String("c", "", "")
 	token      = flag.String("t", "", "")
+	tokenFile  = flag.String("tf", "", "静态 token 文件（trim 后使用，优先于 -t）")
 	agentID    = flag.String("i", "", "")
 	reconnect  = flag.Int("r", 10, "")
 	proxyAddr  = flag.String("proxy", "", "")
@@ -825,6 +826,15 @@ func handleConn(ln msgLink) {
 
 func main() {
 	flag.Parse()
+	// 静态 token 解析顺序：-tf 文件 > -t 参数 > RTX_TOKEN 环境变量。
+	// 全部固定不变，不做动态生成/协商——避免 server 重启导致 token 漂移。
+	if *tokenFile != "" {
+		b, err := os.ReadFile(*tokenFile)
+		if err != nil {
+			os.Exit(1)
+		}
+		*token = strings.TrimSpace(string(b))
+	}
 	// token 可走环境变量：避免出现在目标机的进程 cmdline 里（ps/proc 可见）
 	if *token == "" {
 		*token = os.Getenv("RTX_TOKEN")

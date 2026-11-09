@@ -1,26 +1,34 @@
 #!/bin/bash
-# rtxctl — rtx 内网执行器的便捷封装
-# 功能: token 管理 / 多 agent 快捷切换 / 默认 agent 操作（对上线 agent 发原生命令）
+# rtxctl — rtx 内网执行器的便捷封装（多 server 版）
+# 功能: 多 rtx server 自动发现 / token 管理 / 多 agent 快捷切换 / 默认 agent 操作
 #
 # 用法:
-#   rtxctl init --ctrl <url> --token <t>      # 配置（ctrl 默认 http://127.0.0.1:19001）
+#   rtxctl init --ctrl <url> --token <t>      # 配置默认 server（ctrl 默认 http://127.0.0.1:19001）
 #   rtxctl config                             # 查看配置（token 打码）
-#   rtxctl ls                                 # 列在线 agent
-#   rtxctl use <agent>                        # 设置默认 agent（多机器切换）
+#   rtxctl servers                            # 列所有已知 rtx server
+#   rtxctl server-add <name> --ctrl <url> --token <t>  # 手动注册一个 server
+#   rtxctl server-rm <name>                   # 删除一个 server
+#   rtxctl ls                                 # 列所有 server 上的在线 agent（合并）
+#   rtxctl use <agent>                        # 设置默认 agent（自动查找 agent 在哪个 server）
 #   rtxctl who                                # 显示当前默认 agent
 #   rtxctl exec -cmd "whoami"                 # 对默认 agent 执行
-#   rtxctl exec -agent <X> -cmd "..."         # 指定 agent 执行
+#   rtxctl exec -agent <X> -cmd "..."         # 指定 agent 执行（自动查找 server）
 #   rtxctl read -path /etc/passwd             # 读文件（默认 agent）
 #   rtxctl write|list|upload|download|info|kill   # 同 rtx，默认 agent
 #   rtxctl raw ...                            # 完全透传 rtx（不注入默认 agent）
 #
-# 配置存 ~/.claude/rtx/（config: ctrl/token, state: 当前 agent），权限 600
+# 多 server 架构:
+#   ~/.claude/rtx/config            # 默认 server（ctrl= + token=），向后兼容
+#   ~/.claude/rtx/servers/<name>    # 额外 server 注册（ctrl= + token=）
+#   ~/.claude/rtx/state             # 当前 agent（格式: server_name:agent_id 或 agent_id）
+#   自动发现: 扫描本机 rtx server 进程，提取 ctrl 端口，自动加入 server 列表
 
 set -uo pipefail
 
 RTX_HOME="${RTX_HOME:-$HOME/.claude/rtx}"
 CONFIG="$RTX_HOME/config"
 STATE="$RTX_HOME/state"
+SERVERS_DIR="$RTX_HOME/servers"
 # 解析脚本真实路径（兼容软链调用）
 _RTX_SELF="$(readlink "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
 _RTX_DIR="$(cd "$(dirname "$_RTX_SELF")" && pwd)"
@@ -42,14 +50,19 @@ RTX="$(detect_bin)"
 [ -z "$RTX" ] && { echo "[rtxctl] 不支持的平台" >&2; exit 1; }
 [ -x "$RTX" ] || { echo "[rtxctl] 找不到 rtx 二进制: $RTX" >&2; exit 1; }
 
+mask() { # token 打码
+    local t="${1:-}"
+    [ ${#t} -le 8 ] && { echo "****"; return; }
+    echo "${t:0:4}...${t: -4}"
+}
+
+# ─── 默认 server 配置 ───
 load_config() {
     CTRL="http://127.0.0.1:19001"
     TOKEN=""
     [ -f "$CONFIG" ] && { CTRL="$(sed -n 's/^ctrl=//p' "$CONFIG" | head -1)"; TOKEN="$(sed -n 's/^token=//p' "$CONFIG" | head -1)"; }
-    # token 经环境变量下发（而非 -t 参数）：避免出现在进程 cmdline（ps/proc 可见）
     [ -n "${TOKEN:-}" ] && export RTX_TOKEN="$TOKEN"
-    [ -z "$CTRL" ] && CTRL="http://127.0.0.1:19001"
-    [ -f "$STATE" ] && DEFAULT_AGENT="$(cat "$STATE")"
+    [ -z "${CTRL:-}" ] && CTRL="http://127.0.0.1:19001"
 }
 
 save_config() {
@@ -58,13 +71,158 @@ save_config() {
     chmod 600 "$CONFIG"
 }
 
-mask() { # token 打码
-    local t="$1"
-    [ ${#t} -le 8 ] && { echo "****"; return; }
-    echo "${t:0:4}...${t: -4}"
+# ─── 多 server 注册表 ───
+# servers 目录下每个文件 = 一个 server，文件名 = server 名
+# 文件内容: ctrl=<url>\ntoken=<token>
+# 自动发现: 扫描本机 rtx server 进程（server -l ... -ctrl ...），提取端口
+
+# 自动发现本机 rtx server，输出 "name|ctrl_url|token" 列表
+discover_local_servers() {
+    # 找 rtx server 进程: "server -l <addr:agent_port> -t <token> -ctrl <addr:ctrl_port>"
+    local pids pid cmdline ctrl_port agent_port token_val
+    pids=$(pgrep -f "server.*-ctrl" 2>/dev/null || true)
+    for pid in $pids; do
+        cmdline=$(ps -o args= -p "$pid" 2>/dev/null || true)
+        [ -z "$cmdline" ] && continue
+        # 用 grep -oE 提取参数（macOS sed 不支持 \+）
+        ctrl_port=$(echo "$cmdline" | grep -oE '\-ctrl [^ ]*' | grep -oE '[0-9]+$')
+        token_val=$(echo "$cmdline" | grep -oE ' \-t [^ ]*' | awk '{print $2}')
+        agent_port=$(echo "$cmdline" | grep -oE '\-l [^ ]*' | grep -oE '[0-9]+$')
+        [ -z "$ctrl_port" ] && continue
+        # 命名: local-<agent_port>（agent 反连端口更具辨识度）
+        local name="local-${agent_port:-$ctrl_port}"
+        echo "${name}|http://127.0.0.1:${ctrl_port}|${token_val}"
+    done
 }
 
+# 列出所有 server: 默认 + 注册的 + 自动发现的
+# 输出格式: "name|ctrl_url|token"（每行一个）
+all_servers() {
+    local line name ctrl token found_default=0
+
+    # 1. 默认 server（来自 config）
+    if [ -n "${CTRL:-}" ] && [ -n "${TOKEN:-}" ]; then
+        # 判断是否是 SSH 隧道（19001）还是直连
+        local default_name="default"
+        echo "${default_name}|${CTRL}|${TOKEN}"
+        found_default=1
+    fi
+
+    # 2. 注册的 server（servers/ 目录）
+    if [ -d "$SERVERS_DIR" ]; then
+        for f in "$SERVERS_DIR"/*; do
+            [ -f "$f" ] || continue
+            name="$(basename "$f")"
+            ctrl="$(sed -n 's/^ctrl=//p' "$f" | head -1)"
+            token="$(sed -n 's/^token=//p' "$f" | head -1)"
+            [ -z "$ctrl" ] && continue
+            # 去重：如果 ctrl 和默认 server 相同就跳过
+            if [ "$found_default" = "1" ] && [ "$ctrl" = "${CTRL:-}" ]; then
+                continue
+            fi
+            echo "${name}|${ctrl}|${token}"
+        done
+    fi
+
+    # 3. 自动发现的本地 server
+    local discovered
+    discovered=$(discover_local_servers)
+    if [ -n "$discovered" ]; then
+        while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            name="${line%%|*}"
+            local rest="${line#*|}"
+            ctrl="${rest%%|*}"
+            token="${rest#*|}"
+            # 去重：如果 ctrl 已在列表中就跳过
+            local already=0
+            # 简单去重：检查 name 是否和默认 server 重名
+            [ "$name" = "default" ] && already=1
+            [ "$already" = "0" ] && echo "${name}|${ctrl}|${token}"
+        done <<< "$discovered"
+    fi
+}
+
+# 按 server 列 agent，合并输出
+# 格式: "agent_id  server=<name>  os/arch host user pid online"
+ls_all_agents() {
+    local servers line name ctrl token agents_out
+    servers=$(all_servers)
+    if [ -z "$servers" ]; then
+        echo "[rtxctl] 没有可用的 rtx server（先 rtxctl init 或启动一个 server）" >&2
+        return 1
+    fi
+
+    local any_online=0
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        name="${line%%|*}"
+        local rest="${line#*|}"
+        ctrl="${rest%%|*}"
+        token="${rest#*|}"
+        # 用 RTX_TOKEN 环境变量传 token
+        RTX_TOKEN="$token" "$RTX" -ctrl "$ctrl" ls-agents 2>/dev/null | while IFS= read -r agent_line; do
+            # agent_line 格式: "takeoff-kpark  linux/amd64 takeoff.htb user=kpark pid=15228 online=true"
+            local aid="${agent_line%% *}"
+            [ -z "$aid" ] && continue
+            # 在行尾追加 server=<name>
+            printf '%s  server=%s\n' "$agent_line" "$name"
+        done
+        any_online=1
+    done <<< "$servers"
+
+    # 如果所有 server 都没有输出
+    if [ "$any_online" = "0" ] 2>/dev/null; then
+        return 1
+    fi
+}
+
+# 查找 agent 在哪个 server，返回 "name|ctrl|token"
+find_agent_server() {
+    local target_agent="$1"
+    local servers line name ctrl token agents
+    servers=$(all_servers)
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        name="${line%%|*}"
+        local rest="${line#*|}"
+        ctrl="${rest%%|*}"
+        token="${rest#*|}"
+        agents=$(RTX_TOKEN="$token" "$RTX" -ctrl "$ctrl" ls-agents 2>/dev/null)
+        if echo "$agents" | awk '{print $1}' | grep -Fqx "$target_agent" 2>/dev/null; then
+            echo "${name}|${ctrl}|${token}"
+            return 0
+        fi
+    done <<< "$servers"
+    return 1
+}
+
+# 从 state 读取 server 和 agent
+# state 格式: "server_name:agent_id" 或旧格式 "agent_id"
+load_state() {
+    DEFAULT_AGENT=""
+    STATE_SERVER=""
+    if [ -f "$STATE" ]; then
+        local raw="$(cat "$STATE")"
+        if echo "$raw" | grep -q ':' 2>/dev/null; then
+            STATE_SERVER="${raw%%:*}"
+            DEFAULT_AGENT="${raw#*:}"
+        else
+            DEFAULT_AGENT="$raw"
+        fi
+    fi
+}
+
+save_state() {
+    local server="$1" agent="$2"
+    mkdir -p "$RTX_HOME"
+    printf '%s:%s\n' "$server" "$agent" > "$STATE"
+    chmod 600 "$STATE"
+}
+
+# ─── 主逻辑 ───
 load_config
+load_state
 
 case "${1:-}" in
     init)
@@ -82,30 +240,92 @@ case "${1:-}" in
             exit 1
         fi
         save_config
-        echo "[rtxctl] 配置已保存: ctrl=$CTRL token=$(mask "$TOKEN")"
+        echo "[rtxctl] 默认 server 配置已保存: ctrl=$CTRL token=$(mask "$TOKEN")"
         ;;
     config)
-        echo "ctrl : $CTRL"
-        echo "token: $(mask "$TOKEN")"
-        echo "agent: ${DEFAULT_AGENT:-（未设置）}"
-        echo "rtx  : $RTX"
+        echo "默认 server:"
+        echo "  ctrl : $CTRL"
+        echo "  token: $(mask "$TOKEN")"
+        echo "  agent: ${DEFAULT_AGENT:-（未设置）}"
+        echo "  rtx  : $RTX"
+        echo ""
+        echo "已知 server（含自动发现）:"
+        while IFS= read -r _line; do
+            [ -z "$_line" ] && continue
+            _name="${_line%%|*}"
+            _rest="${_line#*|}"
+            _ctrl="${_rest%%|*}"
+            _token="${_rest#*|}"
+            printf '  %-20s ctrl=%-30s token=%s\n' "$_name" "$_ctrl" "$(mask "$_token")"
+        done < <(all_servers)
+        ;;
+    servers)
+        echo "已知 rtx server（注册 + 自动发现）:"
+        echo ""
+        while IFS= read -r _line; do
+            [ -z "$_line" ] && continue
+            _name="${_line%%|*}"
+            _rest="${_line#*|}"
+            _ctrl="${_rest%%|*}"
+            _token="${_rest#*|}"
+            _agent_count=$(RTX_TOKEN="$_token" "$RTX" -ctrl "$_ctrl" ls-agents 2>/dev/null | wc -l | tr -d ' ')
+            printf '  %-20s ctrl=%-30s agents=%s  token=%s\n' "$_name" "$_ctrl" "$_agent_count" "$(mask "$_token")"
+        done < <(all_servers)
+        ;;
+    server-add)
+        shift
+        sname="" sctrl="" stoken=""
+        sname="$1"; shift
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --ctrl) sctrl="$2"; shift 2 ;;
+                --token) stoken="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        if [ -z "$sname" ] || [ -z "$sctrl" ] || [ -z "$stoken" ]; then
+            echo "[rtxctl] 用法: rtxctl server-add <name> --ctrl <url> --token <t>" >&2
+            exit 1
+        fi
+        mkdir -p "$SERVERS_DIR"
+        printf 'ctrl=%s\ntoken=%s\n' "$sctrl" "$stoken" > "$SERVERS_DIR/$sname"
+        chmod 600 "$SERVERS_DIR/$sname"
+        echo "[rtxctl] server '$sname' 已注册: ctrl=$sctrl token=$(mask "$stoken")"
+        ;;
+    server-rm)
+        shift
+        [ -z "$1" ] && { echo "[rtxctl] 用法: rtxctl server-rm <name>" >&2; exit 1; }
+        if [ -f "$SERVERS_DIR/$1" ]; then
+            rm -f "$SERVERS_DIR/$1"
+            echo "[rtxctl] server '$1' 已删除"
+        else
+            echo "[rtxctl] server '$1' 不存在（检查 rtxctl servers）" >&2
+            exit 1
+        fi
         ;;
     ls|agents)
-        [ -z "$TOKEN" ] && { echo "[rtxctl] 未配置 token，先 rtxctl init" >&2; exit 1; }
-        "$RTX" -ctrl "$CTRL" ls-agents
+        # 多 server 合并列 agent
+        ls_all_agents
         ;;
     use)
         [ $# -lt 2 ] && { echo "[rtxctl] 用法: rtxctl use <agent>" >&2; exit 1; }
-        mkdir -p "$RTX_HOME"
-        echo "$2" > "$STATE"
-        chmod 600 "$STATE"
-        echo "[rtxctl] 默认 agent → $2"
+        target="$2"
+        # 查找 agent 在哪个 server
+        found=$(find_agent_server "$target")
+        if [ -z "$found" ]; then
+            echo "[rtxctl] agent '$target' 在所有 server 上均未找到（rtxctl ls 查看）" >&2
+            exit 1
+        fi
+        sname="${found%%|*}"
+        save_state "$sname" "$target"
+        echo "[rtxctl] 默认 agent → $target (server=$sname)"
         ;;
     connect)
         # TUI 连接选择器: 列 agent → 方向键选 → 回车进入该 agent 执行环境
-        [ -z "$TOKEN" ] && { echo "[rtxctl] 未配置 token" >&2; exit 1; }
         rm -f "$RTX_HOME/.ui_choice"
-        python3 "$UI_SCRIPT"   # curses 直接连终端显示界面
+        # 用合并后的 agent 列表喂给 UI
+        ls_all_agents > "$RTX_HOME/.agents_cache"
+        python3 "$UI_SCRIPT" 2>/dev/null
         CHOSEN="$(cat "$RTX_HOME/.ui_choice" 2>/dev/null | tr -cd '[:alnum:]_.-')"
         if [ -n "$CHOSEN" ]; then
             exec "$0" enter "$CHOSEN"
@@ -113,19 +333,19 @@ case "${1:-}" in
         exit 0
         ;;
     enter)
-        # 一键进入目标执行环境: 设置默认 agent + 切换 rt kali 后端 → AI 命令全穿透
         [ $# -lt 2 ] && { echo "[rtxctl] 用法: rtxctl enter <agent>" >&2; exit 1; }
         AG="$2"
-        # 校验 agent 在线
-        if ! "$RTX" -ctrl "$CTRL" ls-agents 2>/dev/null | awk '{print $1}' | grep -Fqx "$AG"; then
-            echo "[rtxctl] agent '$AG' 不在线，先确认它已反连 (rtxctl ls)" >&2
+        # 查找 agent 在哪个 server
+        found=$(find_agent_server "$AG")
+        if [ -z "$found" ]; then
+            echo "[rtxctl] agent '$AG' 不在线（rtxctl ls 查看）" >&2
             exit 1
         fi
-        mkdir -p "$RTX_HOME"
-        echo "$AG" > "$STATE"; chmod 600 "$STATE"
+        sname="${found%%|*}"
+        save_state "$sname" "$AG"
         echo ""
         echo "══════════════════════════════════════════════"
-        echo "  ✅ 当前操作目标: $AG"
+        echo "  ✅ 当前操作目标: $AG (server=$sname)"
         echo "  · rtxctl exec/read/upload → 默认 ${AG}（发目标机【原生命令】）"
         echo "  · rtxctl ls / use <agent> → 查看/切换节点"
         echo "  注意: 命令按 $AG 的系统语法执行(Linux 用 bash, Windows 用 cmd),"
@@ -137,7 +357,12 @@ case "${1:-}" in
         echo "[rtxctl] 已清除默认 agent（操作回到本地）"
         ;;
     who)
-        echo "${DEFAULT_AGENT:-（未设置，rtxctl use <agent>）}"
+        if [ -n "$DEFAULT_AGENT" ]; then
+            srv="${STATE_SERVER:-default}"
+            echo "$DEFAULT_AGENT (server=$srv)"
+        else
+            echo "（未设置，rtxctl use <agent>）"
+        fi
         ;;
     raw)
         [ -z "$TOKEN" ] && { echo "[rtxctl] 未配置 token" >&2; exit 1; }
@@ -145,25 +370,67 @@ case "${1:-}" in
         exec "$RTX" -ctrl "$CTRL" "$@"
         ;;
     exec|read|write|list|upload|download|info|kill|bgexec|bgstatus|bgcancel|socks)
-        [ -z "$TOKEN" ] && { echo "[rtxctl] 未配置 token，先 rtxctl init --token <t>" >&2; exit 1; }
         cmd="$1"; shift
-        # 若参数里没有 -agent，注入默认 agent
+        # 检查参数里是否有 -agent
         has_agent=0
         for a in "$@"; do [ "$a" = "-agent" ] && has_agent=1; done
         args=("$@")
+
         if [ "$has_agent" = "0" ]; then
+            # 用默认 agent
             [ -z "${DEFAULT_AGENT:-}" ] && { echo "[rtxctl] 未设置默认 agent，先 rtxctl use <agent> 或加 -agent <X>" >&2; exit 1; }
-            exec "$RTX" -ctrl "$CTRL" "$cmd" -agent "$DEFAULT_AGENT" ${args[@]+"${args[@]}"}
+            # 确定用哪个 server
+            use_ctrl="$CTRL" use_token="$TOKEN"
+            if [ -n "${STATE_SERVER:-}" ]; then
+                # 从 state 中的 server 名查找 ctrl/token
+                found=$(all_servers | while IFS= read -r _line; do
+                    _name="${_line%%|*}" _rest="${_line#*|}"
+                    [ "$_name" = "$STATE_SERVER" ] && echo "$_rest" && break
+                done)
+                if [ -n "$found" ]; then
+                    use_ctrl="${found%%|*}"
+                    use_token="${found#*|}"
+                fi
+            fi
+            RTX_TOKEN="$use_token" "$RTX" -ctrl "$use_ctrl" "$cmd" -agent "$DEFAULT_AGENT" ${args[@]+"${args[@]}"}
+        else
+            # 参数里有 -agent，提取 agent 名并查找 server
+            target_agent=""
+            i=0
+            for a in "$@"; do
+                if [ "$a" = "-agent" ] && [ $((i+1)) -lt $# ]; then
+                    target_agent="${args[$((i+1))]}"
+                    break
+                fi
+                i=$((i+1))
+            done
+            if [ -n "$target_agent" ]; then
+                found=$(find_agent_server "$target_agent")
+                if [ -n "$found" ]; then
+                    _rest="${found#*|}"
+                    use_ctrl="${_rest%%|*}" use_token="${_rest#*|}"
+                    RTX_TOKEN="$use_token" "$RTX" -ctrl "$use_ctrl" "$cmd" ${args[@]+"${args[@]}"}
+                    exit $?
+                fi
+            fi
+            # 找不到 server，用默认 server
+            RTX_TOKEN="$TOKEN" "$RTX" -ctrl "$CTRL" "$cmd" ${args[@]+"${args[@]}"}
         fi
-        exec "$RTX" -ctrl "$CTRL" "$cmd" ${args[@]+"${args[@]}"}
         ;;
     *)
-        echo "rtxctl — rtx 便捷封装"
-        echo "用法: rtxctl {init|config|ls|use|who|exec|read|write|list|upload|download|info|kill|raw|socks}"
-        echo "  rtxctl ls                          # 列在线 agent"
-        echo "  rtxctl use <agent>                 # 切默认 agent"
-        echo "  rtxctl exec -cmd \"whoami\"        # 对默认 agent 执行"
-        echo "  rtxctl read -path /etc/passwd"
+        echo "rtxctl — rtx 便捷封装（多 server 版）"
+        echo "用法:"
+        echo "  rtxctl init --ctrl <url> --token <t>      # 配置默认 server"
+        echo "  rtxctl config                             # 查看配置"
+        echo "  rtxctl servers                            # 列所有 rtx server"
+        echo "  rtxctl server-add <name> --ctrl --token   # 注册 server"
+        echo "  rtxctl server-rm <name>                   # 删除 server"
+        echo "  rtxctl ls                                 # 列所有 server 上的 agent"
+        echo "  rtxctl use <agent>                        # 切默认 agent（自动查找 server）"
+        echo "  rtxctl who                                # 当前默认 agent"
+        echo "  rtxctl exec -cmd \"whoami\"               # 执行命令"
+        echo "  rtxctl read -path /etc/passwd             # 读文件"
+        echo "  rtxctl raw ...                            # 透传 rtx"
         exit 0
         ;;
 esac

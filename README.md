@@ -27,7 +27,7 @@ Local (AI / brain)                VPS (relay server)               Inner-network
 
 **Design highlights**:
 - **Brain outside, executor inside**: API keys / model inference never land on the inner network; agents don't need outbound access to model APIs
-- **Executor is a 3MB static binary**: pure Go standard library (zero third-party deps), cross-platform (Linux / Windows / macOS / ARM)
+- **Executor is a ~5.8MB static binary**: Go standard library + vendored yamux (MPL-2.0), offline-reproducible build, cross-platform (Linux / Windows / macOS / ARM)
 - **Reverse RPC**: agents dial out, punching through NAT and multi-hop tunnels, with automatic reconnection (random jitter)
 - **Remote execution for AI**: agents act as AI execution endpoints — commands run natively on the target (Linux= bash / Windows= cmd), results return locally
 - **Built-in pivoting (v1.5, SOCKS5)**: multiplexed over the existing control connection (yamux) with the listener on the **controller** side — the target gains **no new listening port, no extra binary, no extra connection**; `socks5h` (remote DNS) so inner-network names resolve on the agent side; hosts without egress chain in via `rtx socks -expose` on the pivot (v1.6) + `-proxy socks5://<pivot>:1080 -tls -pin`
@@ -115,13 +115,14 @@ Agent callback mode by egress: **TCP** (default) / **TLS** (`-tls -pin`) / **ws|
 ## Remote reachability scenarios
 
 - Local machine can't reach the target but an online agent can → deploy the agent on the reachable host; all AI operations are tunneled there
+- **Target can reach your local machine directly (same VPN / you have a public IP) → no VPS needed**: run the server locally, agent dials `-c <your-IP>:<port>`; `--ctrl` still binds `127.0.0.1`. Verify reachability from the **target side** (`nc -z`) — testing your own VPN/tun IP from the server host can give a false negative (see Security)
 - Multi-layer inner networks → agents dial back via tunnel port-forwarding / SOCKS5 (`-proxy`)
 - AI integration → Claude Code MCP (`rtx_mcp_server.py`), AI calls rtx_* tools to execute on agents
 
 ## Build artifacts
 
-~3MB per platform: darwin / linux-amd64 / linux-arm64 / windows-amd64 / windows-arm64
-(`-ldflags="-s -w"` + CGO=0 + pure standard library)
+~5.8MB per platform (stripped): darwin / linux-amd64 / linux-arm64 / windows-amd64 / windows-arm64
+(`-ldflags="-s -w"` + CGO=0 + pure standard library + vendored yamux; the yamux vendor in v1.5 grew it from the early ~3MB, so the legacy "3MB" claim is stale)
 
 ## Security
 
@@ -130,6 +131,15 @@ Agent callback mode by egress: **TCP** (default) / **TLS** (`-tls -pin`) / **ws|
 - **TLS channel (v1.1)**: server `-tls` self-signed cert + agent `-tls -pin <fp>` certificate pinning
 - **Static hardening (v1.1)**: neutral module path, XOR-obfuscated key strings, silenced help text
 - Operational note: on EDR-monitored hosts, deploy agents through legitimate channels; kill and clean up residuals afterwards
+
+### Operational OPSEC notes (empirically confirmed 2026-11, HTB Takeoff, local-machine-as-server)
+
+- ⚠️ **Binding ctrl to 0.0.0.0 lets a compromised target hit your C2**: target root can read the token from the agent's `ps` cmdline AND dial back to the ctrl port → can control/kill your agents or pivot through your C2 into your network. Always bind 127.0.0.1 (empirically: target `nc -z <your-VPN-IP> <ctrl-port>` = REACHABLE, `curl` returns 404).
+- **Use the `RTX_TOKEN` env var, not `-t`**: `-t` puts the token in the agent's `ps` command line (empirically visible in plaintext); systemd units should use `Environment=RTX_TOKEN=...` with no `-t` in ExecStart.
+- **Agent id must be unique per process**: the server registers by id, last writer wins; reusing an id makes the whole id appear offline after you kill any one process.
+- **When cleaning up the channel's own processes via that channel, use explicit PIDs**: a broad `-f` pattern (e.g. `pkill -f rtxa`) matches the agent itself → exec timeout (self-DoS).
+- **Verify reachability from the target side**: `nc <your-own-VPN/tun-IP>` from the server host can be a false negative (macOS doesn't loop back to its own tun IP); confirm from the agent side with `nc -z <server-IP> <port>`.
+- **`lsof` before binding a port**: common ports (9000/8080) are often taken.
 
 ## Changelog
 
