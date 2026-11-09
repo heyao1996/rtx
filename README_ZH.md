@@ -136,7 +136,7 @@ rtxctl ls && rtxctl exec -cmd "whoami"
 ### 实战 OPSEC 注意事项（2026-11 实证，HTB Takeoff 本机作 server）
 
 - ⚠️ **ctrl 绑 0.0.0.0 = 被控目标反打你的 C2**：目标 root 既能从 agent 进程 `ps` 读到 token，又能反连 ctrl 端口 → 可控制/杀死你的 agent、或把 C2 当跳板打你内网。务必绑 127.0.0.1（实测：目标 `nc -z <本机VPN-IP> <ctrl-port>` = REACHABLE、`curl` 返回 404）。
-- **token 走 `RTX_TOKEN` 环境变量，禁用 `-t`**：`-t` 使 token 出现在 agent 进程 `ps` 命令行（实测明文可见）；systemd unit 用 `Environment=RTX_TOKEN=...` + ExecStart 不带 `-t`。
+- **token 走 `RTX_TOKEN` 环境变量（或 `-tf <文件>`），禁用 `-t`**：`-t` 使 token 出现在 agent 进程 `ps` 命令行（实测明文可见）；systemd unit 用 `Environment=RTX_TOKEN=...` + ExecStart 不带 `-t`。`-tf` 从文件读（去空白），cmdline 里同样没有 token。2026-11-09 实测：用 `RTX_TOKEN` 时 `/proc/<pid>/cmdline` 里 **0** 个 32 位十六进制串。
 - **agent id 每进程唯一**：server 按 id 注册、后连覆盖前者（last-writer-wins）；复用 id 会在 kill 任一进程后误判整个 id offline。
 - **通过 C2 通道清理该通道自身进程，用具体 PID**：宽 `-f` pattern（如 `pkill -f rtxa`）会匹配到 agent 自身 → exec timeout 自残。
 - **验证可达性从目标侧验**：本机 `nc <自己VPN/tun IP>` 可能假阴性（macOS 对本机→自己 tun IP 不本地回环），须从 agent 侧 `nc -z <server-IP> <port>` 确认。

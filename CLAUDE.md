@@ -28,6 +28,7 @@ API 并下发任务（执行命令 / 读写文件 / 传输数据），如同直�
 - `internal/tlsx` — TLS 通道（自签证书 + pin 校验）
 - `internal/ws` — WebSocket 回调通道
 - `rtxctl` — bash 便捷封装：token 管理 / 默认 agent / TUI picker
+- agent/server 的 token **优先用 `RTX_TOKEN=` 或 `-tf <文件>`**，`-t` 会进进程 cmdline（目标机可读）；`rtxctl` 全程已用 `RTX_TOKEN=` 传参，不要改成 `-t`。
 - `rtx_ui.py` — curses 节点选择器
 - `rtx_mcp_server.py` — stdio MCP 服务器，向 Claude Code/MCP 客户端暴露
   `rtx_ls / rtx_enter / rtx_exec / rtx_read / rtx_write / rtx_socks_up（含 mode=ctrl/expose）/ ...`（内部调用 rtxctl；共 16 个工具）

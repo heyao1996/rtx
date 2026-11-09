@@ -27,6 +27,7 @@ relayed by a public VPS server. See `README.md` for the full picture.
 - `internal/tlsx` — TLS channel helpers (self-signed cert + pin verification).
 - `internal/ws` — WebSocket callback channel helpers.
 - `rtxctl` — convenience bash wrapper (token mgmt / default agent / TUI).
+- Pass the token via **`RTX_TOKEN=` or `-tf <file>`**, not `-t` (`-t` lands in the process cmdline, readable by any local user); `rtxctl` already does this everywhere.
 - `rtx_ui.py` — node connection picker (curses TUI).
 - `rtx_mcp_server.py` — stdio MCP server exposing `rtx_*` tools to Claude Code
   / MCP clients (calls `rtxctl` under the hood).

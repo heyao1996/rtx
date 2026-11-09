@@ -1,16 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-rtx_mcp_server.py — rtx C2 的 Claude Code MCP 工具服务器（stdio）
+rtx_mcp_server.py — rtx C2 的 MCP 工具服务器（stdio），**Claude Code 与 pi 共用同一份**
 
-让 claude 打开即带内网/远程机器控制能力（等价打开 C2）：
+让 agent 打开即带内网/远程机器控制能力（等价打开 C2）：
   rtx_ls / rtx_enter / rtx_exec / rtx_read / rtx_write /
   rtx_list / rtx_upload / rtx_download / rtx_info / rtx_exit
   rtx_bgexec / rtx_bgstatus / rtx_bgcancel
   rtx_socks_up / rtx_socks_down / rtx_socks_list（穿透：控制侧起 SOCKS，流量经 agent 网络栈）
 
-实现: MCP stdio (newline-delimited JSON-RPC 2.0)，工具内部调用 rtxctl
-（token/默认 agent 持久化在 ~/.claude/rtx/）。无第三方依赖。
+实现: MCP stdio (newline-delimited JSON-RPC 2.0)，工具内部**全部委托 rtxctl** ——
+本文件不自己拼 rtx 命令，所以 token / 默认 agent / 多 server 的语义只有一份实现。
+
+配置位置（两端共享，rtxctl 的 `RTX_HOME`，默认 `~/.claude/rtx/`）：
+  config          默认 server（ctrl= + token=），chmod 600
+  servers/<name>  额外 server
+  state           当前 agent（server_name:agent_id 或 agent_id）
+  ⚠️ 名字带 `.claude` 是历史原因；pi 侧读的是同一个目录（`RTX_HOME` 可覆盖），
+     不要为 pi 单独再建一份，否则"切了 agent 却另一个 harness 不生效"。
+
+token 不出现在任何进程的 cmdline：rtxctl 全程用 `RTX_TOKEN=... rtx ...` 传参
+（2026-11-09 实测：agent 的 /proc/<pid>/cmdline 里 0 个 32 位十六进制串）。
+本文件只调 rtxctl，因此不会引入新的泄漏面。
+
+注册示例（pi 的 mcp.json）：
+  "rtx": {"command": "<py311>/python3", "args": ["~/tools/rtx/rtx_mcp_server.py"]}
+无第三方依赖。
 """
 
 import json
