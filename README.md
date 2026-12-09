@@ -145,6 +145,14 @@ Agent callback mode by egress: **TCP** (default) / **TLS** (`-tls -pin`) / **ws|
 
 ## Changelog
 
+### v1.7.1 (2026-12)
+- **Build script fix (no runtime change)**: `build_all.sh` printed a spurious `No such file or directory` for the two Windows archives — after `cd dist` its size lookup still used `../<name>.zip` (repository root); it now reads the current directory, and the final artifact listing is correct too. Binaries are rebuilt from the same source as v1.7.
+
+### v1.7 (2026-12)
+- **Static token file (`-tf <file>`)**: agent and server can read the token from a file (trimmed); precedence is **`-tf` > `-t` > `RTX_TOKEN`**, so deployments no longer need the token on the process command line (visible to other local users via `ps` / `/proc/<pid>/cmdline`). `-t` stays supported for compatibility.
+- **Token handling aligned across tooling**: `rtxctl` and the MCP server pass the token via `RTX_TOKEN=` everywhere (never `-t`); README / README_ZH / AGENTS / CLAUDE updated accordingly.
+- **Repo hygiene & rebuild**: local `.pi/` tool data is gitignored; 6-platform archives rebuilt (darwin/linux/windows × amd64/arm64) with no protocol change.
+
 ### v1.6 (2026-10)
 - **N-hop chaining for no-egress hosts** (`rtx socks -expose`): a host with no route off its own segment can now be controlled **through the previous hop's SOCKS listener** with zero third-party tunneling tools. `-expose` makes the pivot agent listen **inside its own network** (`TaskSocksExpose`, served by the existing `internal/relay`), so the inner host can dial `-proxy socks5://<pivot>:1080`; `MCP rtx_socks_up` gained a `mode` parameter (`ctrl` | `expose`), tool count unchanged (16). Trade-off, documented rather than hidden: `-expose` is the **only** mode that opens a listening port on the target — bind it to the inner gateway/segment address (never `0.0.0.0`) and stop it with `rtx socks -stop <mux>` when done; the default controller-side listener stays at zero new ports.
 - **Verified end-to-end in a real no-egress network** (docker `--internal`, TLS+pinning on every hop): the container could not reach 1.1.1.1 **or** the controller directly (`Network is unreachable`), yet its agent came online through the pivot's exposed SOCKS; a 3-hop fetch of an inner-network service returned HTTP 200 / 6,205,600 B / 1.91 s with a **byte-identical sha256** at both ends, while a direct attempt from the controller host timed out (000). The extra hop cost nothing measurable (2-hop 1.95–2.13 s vs 3-hop 1.11–1.76 s for the same file and server).

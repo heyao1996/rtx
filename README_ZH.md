@@ -144,6 +144,14 @@ rtxctl ls && rtxctl exec -cmd "whoami"
 
 ## Changelog / 更新记录
 
+### v1.7.1（2026-12）
+- **构建脚本修复（无运行时改动）**：`build_all.sh` 对两个 Windows 包误报 `No such file or directory`——`cd dist` 后体积查询仍用 `../<name>.zip`（仓库根），现改为当前目录；末尾产物列表也一并修正。二进制与 v1.7 同源重建。
+
+### v1.7（2026-12）
+- **静态 token 文件（`-tf <file>`）**：agent 与 server 可从文件读取 token（自动 trim），优先级 **`-tf` > `-t` > `RTX_TOKEN`**，部署时不再需要把 token 放到进程命令行（避免被本机其它用户经 `ps` / `/proc/<pid>/cmdline` 读取）。`-t` 继续兼容。
+- **工具链 token 传法统一**：`rtxctl` 与 MCP server 全程用 `RTX_TOKEN=` 传 token（不再用 `-t`）；README / README_ZH / AGENTS / CLAUDE 同步更新。
+- **仓库卫生与重建**：本地 `.pi/` 工具数据加入 gitignore；六平台产物（darwin/linux/windows × amd64/arm64）重新构建，协议零改动。
+
 ### v1.6（2026-10）
 - **无出网主机的 N 跳串联**（`rtx socks -expose`）：所在网段无出网的机器，现在可**经上一层跳板的 SOCKS 监听**被控，全程零第三方隧道工具。`-expose` 让跳板 agent **在自己网络里**开监听（`TaskSocksExpose`，复用已有 `internal/relay`），内网主机即可 `-proxy socks5://<跳板>:1080` 回连；MCP `rtx_socks_up` 增加 `mode`（`ctrl` | `expose`），工具总数不变（16）。
 - **代价明写不藏**：`-expose` 是**唯一会在目标机开监听端口**的模式 —— 只绑内网网关/网段地址（**勿 0.0.0.0**），用完 `rtx socks -stop <mux>`；默认的控制侧监听仍是"目标机零新增端口"。
