@@ -44,7 +44,7 @@ for d in rtx-*; do
   os=${d#rtx-}; os=${os%%-*}
   if [ "$os" = "windows" ]; then
     ( cd "$d" && zip -q -r "../${d}.zip" . )
-    echo "  ${d}.zip $(ls -lh "../${d}.zip" | awk '{print $5}')"
+    echo "  ${d}.zip $(ls -lh "${d}.zip" | awk '{print $5}')"
   else
     tar -czf "${d}.tar.gz" "$d"
     echo "  ${d}.tar.gz $(ls -lh "${d}.tar.gz" | awk '{print $5}')"
@@ -52,4 +52,4 @@ for d in rtx-*; do
 done
 
 echo "=== 最终产物 ==="
-ls -lh dist/ 2>/dev/null || ls -lh .
+ls -lh .
